@@ -41,6 +41,15 @@ def normalize_status(value: Any) -> str:
     return LEGACY_STATUS_ALIASES.get(normalized, normalized)
 
 
+def effective_courier_assignment_status(assignment_status: str, order_status: Any) -> str:
+    # Staff can record delivery without advancing the assignment itself.
+    if normalize_status(order_status) in {"delivered", "completed"} and assignment_status in {
+        "active", "assigned", "accepted", "picked_up", "in_transit", "delivering", "out_for_delivery",
+    }:
+        return "delivered"
+    return assignment_status
+
+
 def assert_allowed_transition(previous: Any, next_status: Any, *, courier: bool = False) -> tuple[str, str]:
     previous_status = normalize_status(previous or "pending")
     target_status = normalize_status(next_status)

@@ -148,6 +148,7 @@ from ...services.partner_subscription import (
 from ...services.public_read_cache import cache_key, public_read_cache
 from ...services.remote_image import download_product_image
 from ...services.product_identifier import decode_compact_uuid
+from ...services.order_state_machine import effective_courier_assignment_status
 from ...services.realtime import (
     REALTIME_PROTOCOL,
     RealtimeEventService,
@@ -14107,6 +14108,11 @@ async def delivery_assignments(user: User = Depends(require_courier), session: A
         if target is None or target.deleted_at is not None:
             continue
         payload = serialize_record(target)
+        if not local_id:
+            assignment_status = str(assignment.status or "assigned").lower()
+            effective_status = effective_courier_assignment_status(assignment_status, target.status)
+            if effective_status != assignment_status:
+                data["status"] = effective_status
         profile = (await session.execute(select(Profile).where(Profile.user_id == target.user_id).limit(1))).scalar_one_or_none()
         customer = serialize_record(profile) if profile else {}
         data["orders"] = {"order_number": payload.get("order_number") or f"LS-{str(target.id)[:8].upper()}", "status": target.status,

@@ -1033,6 +1033,12 @@ async def refunded_total(session: AsyncSession, order_id: uuid.UUID) -> Decimal:
     return money_or_zero(amount)
 
 
+async def refundable_payment_balance(session: AsyncSession, order_id: uuid.UUID) -> Decimal:
+    paid = await approved_payment_total(session, order_id)
+    already_refunded = await refunded_total(session, order_id)
+    return money(max(paid - already_refunded, Decimal("0.00")))
+
+
 async def sync_order_sales_payables(session: AsyncSession, order: Order, *, reopened: bool = False) -> None:
     from .marketer_referrals import sync_order_marketer_commission
     from .merchant_pricing import sync_order_partner_settlements

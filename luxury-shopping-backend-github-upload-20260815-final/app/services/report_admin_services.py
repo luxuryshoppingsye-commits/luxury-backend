@@ -26,6 +26,7 @@ from ..repositories.resources import serialize_record
 from ..services.catalog_policy import build_public_product_rows, public_product_clauses
 from ..services.financial_calculator import advisory_xact_lock, local_request_total, money, sync_order_sales_payables
 from ..services.notification_service import NotificationPayload, NotificationService
+from ..services.order_state_machine import effective_courier_assignment_status
 from ..services.realtime import RealtimeEventService, realtime_hub
 from .audit_trail import add_audit_log
 
@@ -2353,11 +2354,15 @@ class CourierLocationService:
             "delivering": {"out_for_delivery", "delivered", "failed"},
             "out_for_delivery": {"delivered", "failed"},
         }
-        current = str(assignment.status or "assigned").lower()
         if (assignment.extra_data or {}).get("is_current") is False:
             raise HTTPException(status_code=404, detail="assignment_not_found")
+        assignment_status = str(assignment.status or "assigned").lower()
+        current = effective_courier_assignment_status(assignment_status, order.status) if order is not None else assignment_status
         if status == current:
-            return serialize_record(assignment)
+            payload = serialize_record(assignment)
+            if current != assignment_status:
+                payload["status"] = current
+            return payload
         if current not in allowed:
             raise HTTPException(status_code=409, detail="invalid_assignment_status_transition")
         if status not in set().union(*allowed.values()) or (current in allowed and status not in allowed[current]):

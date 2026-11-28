@@ -65,7 +65,7 @@ from ...services.financial_calculator import (
     line_total,
     loyalty_points,
     money,
-    refunded_total,
+    refundable_payment_balance,
     serialize_local_shopping_requests,
     sync_order_sales_payables,
     unit_price,
@@ -1052,8 +1052,13 @@ async def _attach_courier_assignments(
         )
 
 
-def _return_status_label(status: Any) -> str:
+def _return_status_label(status: Any, refund_amount: Any = None) -> str:
     normalized = str(status or "requested").strip().lower()
+    if refund_amount is not None and money(refund_amount) == 0:
+        if normalized == "refund_pending":
+            return "اجتاز المرتجع الفحص دون مبلغ للصرف"
+        if normalized == "refunded":
+            return "أُغلق الإرجاع دون صرف مبلغ"
     return RETURN_STATUS_LABELS.get(normalized, normalized.replace("_", " "))
 
 
@@ -1092,7 +1097,7 @@ def _return_policy_reason(item: OrderItem, product: Product | None, category: Ca
 
 def _serialize_return(row: Any, items: list[Any] | None = None) -> dict[str, Any]:
     payload = serialize_record(row)
-    payload["status_label"] = _return_status_label(getattr(row, "status", None))
+    payload["status_label"] = _return_status_label(getattr(row, "status", None), getattr(row, "refund_amount", None))
     payload["items"] = [serialize_record(item) for item in (items or [])]
     return payload
 
@@ -4205,7 +4210,8 @@ async def create_customer_return_request(
     configured_fee = order_extra.get("return_fee_amount")
     fee = money(configured_fee) if configured_fee is not None else money(order.shipping_total)
     fee = min(fee, amount)
-    refund_amount = money(max(amount - fee, Decimal("0.00")))
+    eligible_amount = money(max(amount - fee, Decimal("0.00")))
+    refund_amount = min(eligible_amount, await refundable_payment_balance(session, order.id))
     reason = str(body.get("reason") or "تغيير رغبة العميل").strip()[:500]
     refund_method = str(body.get("refundMethod") or body.get("refund_method") or "original_payment").strip().lower()
     if refund_method not in {"original_payment", "store_credit", "wallet_transfer", "cash"}:
@@ -4319,10 +4325,8 @@ async def update_return_status(
         raise HTTPException(status_code=404, detail="order_not_found")
     extra = dict(row.extra_data or {})
     if next_status == "refund_pending":
-        paid = await approved_payment_total(session, order.id)
-        already_refunded = await refunded_total(session, order.id)
         amount = money(row.refund_amount)
-        if amount > money(max(paid - already_refunded, Decimal("0.00"))):
+        if amount > await refundable_payment_balance(session, order.id):
             raise HTTPException(status_code=409, detail="refund_exceeds_paid_amount")
         refunds_model = MODEL_BY_TABLE["refunds"]
         existing_refund = (
@@ -4348,12 +4352,17 @@ async def update_return_status(
             await session.flush()
             extra["refund_id"] = str(refund.id)
         extra["refund_created_at"] = datetime.now(timezone.utc).isoformat()
+        finance_title = "استرداد جاهز للتنفيذ" if amount > 0 else "مرتجع دون مبلغ للصرف"
+        finance_message = (
+            f"اجتاز طلب الإرجاع للطلب {order.order_number} الفحص وأصبح جاهزاً للصرف."
+            if amount > 0 else f"اجتاز طلب الإرجاع للطلب {order.order_number} الفحص دون مبلغ للصرف."
+        )
         await _create_notification(
             session,
             "admin_notifications",
-            title="استرداد جاهز للتنفيذ",
-            body=f"اجتاز طلب الإرجاع للطلب {order.order_number} الفحص وأصبح جاهزاً للصرف.",
-            message=f"اجتاز طلب الإرجاع للطلب {order.order_number} الفحص وأصبح جاهزاً للصرف.",
+            title=finance_title,
+            body=finance_message,
+            message=finance_message,
             type="order_return_refund_pending",
             status="new",
             is_read=False,
@@ -4395,6 +4404,7 @@ async def update_return_status(
     )
     for item_row in item_rows:
         item_row.status = next_status
+    customer_message = f"{_return_status_label(next_status, row.refund_amount)} للطلب {order.order_number}."
     await _create_notification(
         session,
         "notifications",
@@ -4402,8 +4412,8 @@ async def update_return_status(
         recipient_id=order.user_id,
         order_id=order.id,
         title="تحديث طلب الإرجاع",
-        body=f"{_return_status_label(next_status)} للطلب {order.order_number}.",
-        message=f"{_return_status_label(next_status)} للطلب {order.order_number}.",
+        body=customer_message,
+        message=customer_message,
         type="order_return_update",
         status="new",
         is_read=False,
