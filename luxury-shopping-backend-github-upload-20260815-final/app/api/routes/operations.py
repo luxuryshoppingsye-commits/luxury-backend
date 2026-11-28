@@ -6470,6 +6470,63 @@ def _financial_voucher_payload(value: Any) -> dict[str, Any]:
     return payload
 
 
+async def _partner_payment_payloads(session: AsyncSession, rows: list[Any]) -> list[dict[str, Any]]:
+    profile_names: dict[uuid.UUID, str] = {}
+    partner_ids = {row.partner_id for row in rows if row.partner_id}
+    if partner_ids:
+        result = await session.execute(select(Profile.user_id, Profile.full_name).where(
+            Profile.user_id.in_(partner_ids), Profile.deleted_at.is_(None),
+        ))
+        profile_names = dict(result.all())
+    payments = []
+    for row in rows:
+        item = serialize_record(row)
+        extra = row.extra_data or {}
+        for field in ("partner_name", "currency_code", "payment_date", "payment_method", "description", "orders_settled", "voucher_number"):
+            if item.get(field) in (None, "") and field in extra:
+                item[field] = extra[field]
+        item["partner_name"] = _first_text(item.get("partner_name"), profile_names.get(row.partner_id), default="التاجر")
+        item["currency_code"] = item.get("currency_code") or "YER"
+        item["payment_date"] = item.get("payment_date") or item.get("created_at")
+        payments.append(item)
+    return payments
+
+
+async def _partner_settlement_vouchers(
+    session: AsyncSession, *, payment_id: uuid.UUID | None = None,
+) -> list[dict[str, Any]]:
+    model = MODEL_BY_TABLE["partner_payments"]
+    settlements = model.extra_data["orders_settled"].astext
+    clauses = (model.status.in_(("paid", "confirmed", "approved", "completed")),
+               settlements.is_not(None), settlements != "[]")
+    if payment_id is not None:
+        clauses += (model.id == payment_id,)
+    rows = await _rows(session, "partner_payments", clauses=clauses, limit=1 if payment_id else 500)
+    vouchers = []
+    for payment in await _partner_payment_payloads(session, rows):
+        order_ids = payment.get("orders_settled")
+        number = payment.get("voucher_number")
+        if not isinstance(order_ids, list) or not order_ids or not number or not payment.get("partner_id"):
+            continue
+        vouchers.append(_financial_voucher_payload({
+            "id": payment["id"],
+            "voucher_type": "payment",
+            "voucher_number": number,
+            "reference_type": "partner_payment",
+            "reference_id": payment["id"],
+            "partner_id": payment["partner_id"],
+            "amount": payment["amount"],
+            "currency_code": payment["currency_code"],
+            "beneficiary_name": payment["partner_name"],
+            "payment_method": payment.get("payment_method"),
+            "description": _first_text(payment.get("description"), default="تصفية مستحقات التاجر"),
+            "notes": payment.get("notes"),
+            "issued_date": payment["payment_date"],
+            "created_at": payment["created_at"],
+        }))
+    return vouchers
+
+
 @router.get("/api/finance/vouchers")
 async def api_list_vouchers(
     voucher_type: str | None = Query(None, alias="type"),
@@ -6489,7 +6546,13 @@ async def api_list_vouchers(
             ),
         )
     rows = await _rows(session, "financial_vouchers", clauses=clauses, limit=500)
-    return {"data": [_financial_voucher_payload(row) for row in rows]}
+    vouchers = [_financial_voucher_payload(row) for row in rows]
+    if normalized_type != "receipt":
+        issued_numbers = {row["voucher_number"] for row in vouchers if row["voucher_type"] == "payment"}
+        vouchers.extend(row for row in await _partner_settlement_vouchers(session)
+                        if row["voucher_number"] not in issued_numbers)
+        vouchers.sort(key=lambda row: row.get("created_at") or "", reverse=True)
+    return {"data": vouchers[:500]}
 
 
 def _voucher_email_candidate(*values: Any) -> str:
@@ -6524,7 +6587,16 @@ def _voucher_phone_candidates(*values: Any) -> tuple[str, ...]:
 async def _resolve_financial_voucher_recipient(
     session: AsyncSession,
     payload: dict[str, Any],
+    *, settlement_partner_id: uuid.UUID | None = None,
 ) -> tuple[uuid.UUID | None, str, str]:
+    if settlement_partner_id is not None:
+        recipient = (await session.execute(select(User, Profile).outerjoin(
+            Profile, and_(Profile.user_id == User.id, Profile.deleted_at.is_(None)),
+        ).where(User.id == settlement_partner_id, User.is_active.is_(True), User.deleted_at.is_(None)))).first()
+        if recipient is None:
+            return None, "", ""
+        user, profile = recipient
+        return user.id, _voucher_email_candidate(user.email, getattr(profile, "email", None)), getattr(profile, "phone", "") or ""
     extra = payload.get("extra_data") if isinstance(payload.get("extra_data"), dict) else {}
     email = _voucher_email_candidate(
         payload.get("beneficiary_email"),
@@ -6680,10 +6752,18 @@ async def _queue_financial_voucher_delivery(
 ) -> dict[str, Any]:
     voucher_model = MODEL_BY_TABLE["financial_vouchers"]
     row = await session.get(voucher_model, voucher_id)
-    if row is None or getattr(row, "deleted_at", None) is not None:
-        raise HTTPException(status_code=404, detail="voucher_not_found")
-    payload = _financial_voucher_payload(row)
-    recipient_user_id, recipient_email, recipient_phone = await _resolve_financial_voucher_recipient(session, payload)
+    settlement_partner_id = None
+    if row is not None and getattr(row, "deleted_at", None) is None:
+        payload = _financial_voucher_payload(row)
+    else:
+        vouchers = await _partner_settlement_vouchers(session, payment_id=voucher_id)
+        if not vouchers:
+            raise HTTPException(status_code=404, detail="voucher_not_found")
+        payload = vouchers[0]
+        settlement_partner_id = _uuid(payload["partner_id"], "partner_id")
+    recipient_user_id, recipient_email, recipient_phone = await _resolve_financial_voucher_recipient(
+        session, payload, settlement_partner_id=settlement_partner_id,
+    )
     if channel == "email" and delivery_override:
         recipient_email = delivery_override
     if channel == "whatsapp" and delivery_override:
@@ -7417,15 +7497,7 @@ async def api_marketer_payments(staff: User = Depends(require_staff), session: A
 @router.get("/api/finance/partner-payments")
 async def api_partner_payments(staff: User = Depends(require_staff), session: AsyncSession = Depends(get_session)):
     rows = await _rows(session, "partner_payments", limit=500)
-    data = []
-    for row in rows:
-        item = serialize_record(row)
-        extra = dict(item.get("extra_data") or {})
-        for field in ("partner_name", "currency_code", "payment_date", "payment_method", "description", "orders_settled", "voucher_number"):
-            if item.get(field) in (None, "") and field in extra:
-                item[field] = extra[field]
-        data.append(item)
-    return {"data": data}
+    return {"data": await _partner_payment_payloads(session, rows)}
 
 
 @router.get("/api/finance/reports")
