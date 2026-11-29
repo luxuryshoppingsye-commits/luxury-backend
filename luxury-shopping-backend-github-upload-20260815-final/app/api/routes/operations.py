@@ -7509,6 +7509,7 @@ async def api_finance_reports(
     session: AsyncSession = Depends(get_session),
 ):
     ReportGenerationService.require_access(roles)
+    await require_staff_permission(session, staff.id, roles, "reports.view")
     return {"data": await RevenueRecognitionService.report_source(session, start=date_from, end=date_to)}
 
 
