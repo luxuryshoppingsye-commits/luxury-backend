@@ -62,6 +62,7 @@ from ...services.financial_calculator import (
     approved_payment_total,
     calculate_checkout_financials,
     confirmed_order_payment_totals,
+    store_payment_status,
     line_total,
     loyalty_points,
     money,
@@ -2785,8 +2786,7 @@ async def _serialize_orders_with_financials(session: AsyncSession, orders: list[
         total = _money(payload.get("total"))
         payload["paid_amount"] = format(money(paid), "f")
         payload["remaining_balance"] = format(money(max(total - paid, Decimal("0.00"))), "f")
-        if "payment_status" in payload and str(payload.get("payment_status") or "").lower() not in {"refunded", "partial_refund", "partially_refunded", "rejected"}:
-            payload["payment_status"] = "paid" if total > 0 and paid >= total else "partial" if paid > 0 else "pending"
+        payload["payment_status"] = store_payment_status(total, paid, order.payment_status)
         payload.setdefault("shipping_cost", payload.get("shipping_total", "0"))
     await _attach_courier_assignments(session, orders, payloads)
     return payloads
@@ -4018,8 +4018,7 @@ async def order_detail(
     total = money(order.total)
     order_payload["paid_amount"] = format(paid, "f")
     order_payload["remaining_balance"] = format(max(total - paid, Decimal("0.00")), "f")
-    if str(order.payment_status or "").lower() not in {"refunded", "partial_refund", "partially_refunded", "rejected"}:
-        order_payload["payment_status"] = "paid" if total > 0 and paid >= total else "partial" if paid > 0 else "pending"
+    order_payload["payment_status"] = store_payment_status(total, paid, order.payment_status)
     _attach_latest_receipt_to_order_payload(order_payload, order_receipts)
     payload = {
         "order": order_payload,

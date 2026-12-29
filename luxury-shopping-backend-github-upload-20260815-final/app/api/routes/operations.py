@@ -58,6 +58,7 @@ from ...services.auth_service import (
     roles_for,
 )
 from ...services.audit_trail import add_audit_log
+from ...services.partner_payouts import pay_partner
 from ...services.staff_permissions import effective_permissions, require_staff_permission
 from ...services.store_review_compat import (
     create_handover_store_review,
@@ -86,10 +87,12 @@ from ...services.category_integrity import (
 from ...services.function_service import execute_function, execute_public_ai_chat
 from ...services.firebase_auth_service import firebase_admin_configuration_status
 from ...services.image_pipeline import prepare_image_upload
+from ...services.commerce_rules import deduct_order_inventory, eligible_line, parse_strict_quantity
 from ...services.financial_calculator import (
     advisory_xact_lock,
     approved_payment_total,
     confirmed_order_payment_totals,
+    store_payment_status,
     financial_response_row,
     find_idempotent_refund,
     loyalty_next_tier_min_points,
@@ -6504,6 +6507,8 @@ async def _partner_settlement_vouchers(
     rows = await _rows(session, "partner_payments", clauses=clauses, limit=1 if payment_id else 500)
     vouchers = []
     for payment in await _partner_payment_payloads(session, rows):
+        if payment.get("voucher_id"):
+            continue  # An issued document is stored in financial_vouchers.
         order_ids = payment.get("orders_settled")
         number = payment.get("voucher_number")
         if not isinstance(order_ids, list) or not order_ids or not number or not payment.get("partner_id"):
@@ -6533,6 +6538,7 @@ async def api_list_vouchers(
     staff: User = Depends(require_staff),
     session: AsyncSession = Depends(get_session),
 ):
+    await require_staff_permission(session, staff.id, set(await roles_for(session, staff.id)), "vouchers.view")
     normalized_type = str(voucher_type or "").strip().lower()
     if normalized_type and normalized_type not in {"receipt", "payment"}:
         raise HTTPException(status_code=422, detail="invalid_voucher_type")
@@ -7246,7 +7252,7 @@ async def api_partner_settlements(
                 continue
         return 0.0
 
-    grouped: dict[str, dict[str, Any]] = {}
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
     for row, item in zip(rows, serialized):
         extra = dict(getattr(row, "extra_data", {}) or {})
         partner_id = _first_text(
@@ -7266,11 +7272,8 @@ async def api_partner_settlements(
             extra.get("commission_amount"),
             item.get("commission"),
         )
-        partner_amount = number(
-            item.get("partner_amount"),
-            extra.get("partner_amount"),
-            item.get("amount"),
-        )
+        partner_amount = float(money(row.amount))
+        currency = str(extra.get("currency_code") or "YER").upper()
         commission_rate = number(item.get("commission_rate"), extra.get("commission_rate"))
         partner_share_rate = number(
             item.get("partner_share_rate"),
@@ -7278,7 +7281,7 @@ async def api_partner_settlements(
             100 - commission_rate if commission_rate else 0,
         )
         aggregate = grouped.setdefault(
-            partner_id,
+            (partner_id, currency),
             {
                 "partnerId": partner_id,
                 "partnerName": _first_text(
@@ -7293,12 +7296,18 @@ async def api_partner_settlements(
                 "partnerShareAmount": 0.0,
                 "partnerShareRate": partner_share_rate,
                 "settlementIds": [],
+                "currencyCode": currency,
+                "orders": [],
             },
         )
         aggregate["totalSales"] += order_amount
         aggregate["commission"] += commission_amount
-        aggregate["partnerShareAmount"] += partner_amount
+        aggregate["partnerShareAmount"] = round(aggregate["partnerShareAmount"] + partner_amount, 2)
         aggregate["settlementIds"].append(str(row.id))
+        aggregate["orders"].append({
+            "settlementId": str(row.id), "orderId": extra.get("order_id"),
+            "orderNumber": extra.get("order_number"), "amount": partner_amount,
+        })
 
         # Prefer a calculated rate when multiple rows have different rates,
         # while preserving the explicit configured rate for zero-value rows.
@@ -7496,6 +7505,9 @@ async def api_marketer_payments(staff: User = Depends(require_staff), session: A
 
 @router.get("/api/finance/partner-payments")
 async def api_partner_payments(staff: User = Depends(require_staff), session: AsyncSession = Depends(get_session)):
+    permissions = await effective_permissions(session, staff.id, set(await roles_for(session, staff.id)))
+    if permissions.isdisjoint({"accounting.view", "finance.view"}):
+        raise HTTPException(403, "staff_permission_denied")
     rows = await _rows(session, "partner_payments", limit=500)
     return {"data": await _partner_payment_payloads(session, rows)}
 
@@ -10834,44 +10846,21 @@ async def api_create_marketer_payment(request: Request, staff: User = Depends(re
 @router.post("/api/finance/partner-payments", status_code=201)
 async def api_create_partner_payment(request: Request, staff: User = Depends(require_staff), roles: set[str] = Depends(user_roles), session: AsyncSession = Depends(get_session)):
     require_finance_actor(roles)
+    await require_staff_permission(session, staff.id, roles, "finance.update")
     body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(422, "invalid_partner_settlement")
     _validate_payment_record_body(body)
+    if body.get("status") not in ("paid", "confirmed", "approved"):
+        raise HTTPException(422, "invalid_payment_status")
     try:
-        partner_id = uuid.UUID(str(body.get("partner_id") or body.get("partnerId")))
-        settlement_ids = {uuid.UUID(str(value)) for value in body.get("orders_settled", []) or []}
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(422, "invalid_partner_settlement_reference") from exc
-    try:
-        amount = money(body.get("amount"))
-    except InvalidOperation as exc:
-        raise HTTPException(400, "invalid_money_amount") from exc
-    if amount <= 0:
-        raise HTTPException(400, "payment_amount_required")
-    status = body.get("status") or "pending"
-    settlements = []
-    if settlement_ids:
-        model = MODEL_BY_TABLE["partner_settlements"]
-        settlements = (await session.execute(
-            select(model).where(model.id.in_(settlement_ids), model.deleted_at.is_(None))
-            .order_by(model.id).with_for_update()
-        )).scalars().all()
-        if len(settlements) != len(settlement_ids) or any(row.partner_id != partner_id for row in settlements):
-            raise HTTPException(422, "partner_settlement_mismatch")
-        if any(row.status not in {"pending", "unpaid"} for row in settlements):
-            raise HTTPException(409, "partner_settlement_not_pending")
-        if amount != sum((money(row.amount) for row in settlements), Decimal(0)):
-            raise HTTPException(422, "partner_settlement_amount_mismatch")
-    row = await _api_create(session, "partner_payments", {
-        **body, "partner_id": partner_id, "amount": amount, "status": status,
-    }, staff)
-    if status in {"paid", "confirmed", "approved"}:
-        paid_at = row.get("payment_date") or row.get("created_at")
-        for settlement in settlements:
-            settlement.status = "paid"
-            if paid_at:
-                settlement.extra_data = {**(settlement.extra_data or {}), "paid_at": paid_at}
-    await session.commit()
-    return {"data": row}
+        payment = await pay_partner(session, body, staff.id)
+        result = serialize_record(payment)
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
+    return {"data": result}
 
 
 async def _validate_international_receipt_refs(session: AsyncSession, body: dict[str, Any], order_id: uuid.UUID) -> None:
@@ -13171,31 +13160,63 @@ async def create_courier(request: Request, staff: User = Depends(require_staff),
 
 @router.post("/api/admin/orders/manual", status_code=201)
 async def api_create_manual_order(request: Request, staff: User = Depends(require_staff), session: AsyncSession = Depends(get_session)):
+    await require_staff_permission(session, staff.id, set(await roles_for(session, staff.id)), "orders.create")
     body = await request.json()
-    order = Order(
-        order_number=f"E2E-{uuid.uuid4().hex[:10].upper()}",
-        user_id=staff.id,
-        created_by=staff.id,
-        status="pending",
-        payment_status="pending",
-        payment_method=body.get("payment_method"),
-        shipping_total=money(body.get("shipping_cost") or 0),
-        notes=body.get("notes"),
-        shipping_address=body.get("customer") if isinstance(body.get("customer"), dict) else {},
-        extra_data=body,
-    )
-    session.add(order)
-    await session.flush()
-    subtotal = Decimal("0")
-    for item in body.get("items") or []:
-        quantity = int(item.get("quantity") or 1)
-        unit_price = money(item.get("unit_price") or item.get("price") or 0)
-        total_price = unit_price * quantity
-        subtotal += total_price
-        session.add(OrderItem(order_id=order.id, product_name=str(item.get("product_name") or "Manual item"), quantity=quantity, unit_price=unit_price, total_price=total_price, extra_data=item))
-    order.subtotal = subtotal
-    order.total = subtotal + money(order.shipping_total)
+    items = body.get("items") if isinstance(body, dict) else None
+    if not isinstance(items, list) or not items or any(not isinstance(item, dict) for item in items):
+        raise HTTPException(422, "order_items_required")
+    # Lock catalog rows in a stable order, even when two operators enter lines
+    # in different orders. Free-text items have no inventory to deduct.
+    product_ids = {_uuid(item["product_id"], "product_id") for item in items if item.get("product_id")}
+    variant_ids = {_uuid(item["variant_id"], "variant_id") for item in items if item.get("variant_id")}
+    async with session.begin_nested():
+        products = {p.id: p for p in (await session.scalars(
+            select(Product).where(Product.id.in_(product_ids)).order_by(Product.id).with_for_update()
+            .execution_options(populate_existing=True)
+        )).all()} if product_ids else {}
+        variants = {v.id: v for v in (await session.scalars(
+            select(ProductVariant).where(ProductVariant.id.in_(variant_ids)).order_by(ProductVariant.id)
+            .with_for_update().execution_options(populate_existing=True)
+        )).all()} if variant_ids else {}
+        order = Order(
+            user_id=staff.id, created_by=staff.id, status="pending", payment_status="pending",
+            payment_method=body.get("payment_method"), shipping_total=money(body.get("shipping_cost") or 0),
+            notes=body.get("notes"), currency_code="YER",
+            shipping_address=body.get("customer") if isinstance(body.get("customer"), dict) else {},
+            extra_data={key: value for key, value in body.items() if key != "items"},
+        )
+        session.add(order)
+        await session.flush()
+        subtotal = Decimal("0.00")
+        for item in items:
+            quantity = parse_strict_quantity(item.get("quantity", 1))
+            unit_price = money(item.get("unit_price", item.get("price")))
+            name = str(item.get("product_name") or "").strip()
+            if not name or not unit_price.is_finite() or unit_price <= 0:
+                raise HTTPException(422, "invalid_order_item")
+            product_id = _uuid(item["product_id"], "product_id") if item.get("product_id") else None
+            variant_id = _uuid(item["variant_id"], "variant_id") if item.get("variant_id") else None
+            product, variant = products.get(product_id), variants.get(variant_id)
+            if product_id or variant_id:
+                line = await eligible_line(session, product=product, variant=variant,
+                                           variant_id=variant_id, quantity=quantity)
+                name = line.product.name
+            total_price = unit_price * quantity
+            subtotal += total_price
+            order_item = OrderItem(
+                id=uuid.uuid4(), order_id=order.id, product_id=product_id, variant_id=variant_id,
+                partner_id=product.partner_id if product is not None else None,
+                product_name=name, product_image=product.image_url if product else item.get("product_image"),
+                quantity=quantity, unit_price=unit_price, total_price=total_price,
+                extra_data={"pricing_snapshot": {"unit_price": str(unit_price), "quantity": quantity}},
+            )
+            session.add(order_item)
+            if product is not None:
+                await deduct_order_inventory(session, product=product, variant=variant, item=order_item)
+        order.subtotal = subtotal
+        order.total = subtotal + money(order.shipping_total)
     await session.commit()
+    public_read_cache.clear()
     return {"data": serialize_record(order)}
 
 
@@ -15060,6 +15081,7 @@ async def _partner_sales_analytics(
             Order.payment_status.label("payment_status"),
             Order.created_at.label("created_at"),
             Order.user_id.label("customer_id"),
+            Order.total.label("ledger_total"),
             Order.subtotal.label("order_subtotal"),
             Order.discount_total.label("order_discount_total"),
             OrderItem.product_name.label("product_name"),
@@ -15092,6 +15114,7 @@ async def _partner_sales_analytics(
                 "payment_status": payment_status,
                 "created_at": created_at,
                 "customer_id": row["customer_id"],
+                "ledger_total": row["ledger_total"],
                 "subtotal": money(row["order_subtotal"] or 0),
                 "discount_total": money(row["order_discount_total"] or 0),
                 "total": Decimal("0.00"),
@@ -15129,8 +15152,31 @@ async def _partner_sales_analytics(
     orders_count = len(sale_orders)
     contract = await _latest_partner_contract(session, partner_id)
     partner_share_rate = contract_share(contract)
+    ledger = await confirmed_order_payment_totals(session, list(orders))
+    settlement_model = MODEL_BY_TABLE["partner_settlements"]
+    shares = {}
+    paid_partner_earnings = Decimal("0.00")
+    if orders:
+        # Use the accrued share for each sale in the chosen period. A subsequent
+        # contract edit must not recalculate an already issued voucher.
+        snapshots = (await session.execute(
+            select(settlement_model).where(
+                settlement_model.partner_id == partner_id,
+                settlement_model.deleted_at.is_(None),
+                settlement_model.status.in_(("pending", "unpaid", "paid")),
+                settlement_model.extra_data["order_id"].astext.in_([str(key) for key in orders]),
+            ).order_by(settlement_model.created_at)
+        )).scalars()
+        for entry in snapshots:
+            key = entry.extra_data["order_id"]
+            shares[key] = money(entry.amount)
+            if entry.status == "paid":
+                paid_partner_earnings += money(entry.amount)
+    for key, sale in orders.items():
+        sale["partner_amount"] = shares.get(str(key), money(sale["total"] * partner_share_rate / Decimal(100)))
+        sale["payment_status"] = store_payment_status(sale["ledger_total"], ledger.get(key), sale["payment_status"])
     platform_commission_rate = Decimal("100.00") - partner_share_rate
-    expected_partner_earnings = money(gross_revenue * partner_share_rate / Decimal("100.00"))
+    expected_partner_earnings = money(sum((sale["partner_amount"] for sale in sale_orders), Decimal("0.00")))
     expected_platform_commission = money(gross_revenue - expected_partner_earnings)
     pending = sum(1 for row in sale_orders if row["status"] in _PARTNER_SALES_PENDING_STATUSES)
     completed = sum(1 for row in sale_orders if row["status"] == "delivered")
@@ -15199,16 +15245,7 @@ async def _partner_sales_analytics(
         )
     ).one()
     recorded_due = money(due_amount or 0)
-    paid_settlement_amount = (
-        await session.execute(
-            select(func.coalesce(func.sum(settlement_model.amount), 0)).where(
-                settlement_model.partner_id == partner_id,
-                settlement_model.deleted_at.is_(None),
-                func.lower(settlement_model.status) == "paid",
-            )
-        )
-    ).scalar_one()
-    paid_partner_earnings = money(paid_settlement_amount or 0)
+    paid_partner_earnings = money(paid_partner_earnings)
     pending_partner_earnings = money(max(Decimal("0.00"), expected_partner_earnings - paid_partner_earnings))
     settlement_rows = list(
         (
@@ -15318,11 +15355,11 @@ async def _partner_sales_analytics(
                 "order_id": str(order_id),
                 "order_amount": format(row["total"], "f"),
                 "partner_amount": format(
-                    money(row["total"] * partner_share_rate / Decimal("100.00")),
+                    row["partner_amount"],
                     "f",
                 ),
                 "commission_amount": format(
-                    money(row["total"] * platform_commission_rate / Decimal("100.00")),
+                    money(row["total"] - row["partner_amount"]),
                     "f",
                 ),
                 "status": row["status"],
@@ -15451,69 +15488,29 @@ async def download_report_export(
     return await ReportGenerationService(session).download(export_id, actor=staff, roles=roles)
 
 
+@router.post("/api/shipping/quote")
 @router.post("/shipping/quote")
 async def shipping_quote(request: Request, session: AsyncSession = Depends(get_session)):
     body = await request.json()
-    zones_model = MODEL_BY_TABLE["shipping_zones"]
-    zone_id = body.get("shippingZoneId") or body.get("shipping_zone_id")
-    statement = select(zones_model).where(zones_model.is_active.is_(True), zones_model.deleted_at.is_(None))
-    if zone_id:
-        statement = statement.where(zones_model.id == _uuid(zone_id, "shippingZoneId"))
-    result = await session.execute(statement.order_by(zones_model.sort_order))
-    zones = list(result.scalars())
-    selected = zones[0] if zone_id and zones else None
-    if selected is None:
-        destination = str(
-            body.get("city")
-            or body.get("governorate")
-            or body.get("address")
-            or ""
-        ).strip().lower()
-        for row in zones:
-            data = serialize_record(row)
-            candidates = [
-                str(data.get("city") or ""),
-                str(data.get("governorate") or ""),
-                str(data.get("name") or ""),
-                str(data.get("name_en") or ""),
-            ]
-            if any(candidate and candidate.strip().lower() in destination for candidate in candidates):
-                selected = row
-                break
-    if selected is None:
-        if zone_id or destination:
-            raise HTTPException(status_code=404, detail="shipping_zone_not_found")
-        fee, _source, policy = await _shipping_total(
-            session, {}, subtotal=money(body.get("subtotal", 0))
-        )
-        return {
-            "fee": str(fee),
-            "shippingCost": str(fee),
-            "currencyCode": "YER",
-            "label": "شحن مجاني" if policy["free_shipping"] else "رسوم الشحن",
-            "freeShippingThreshold": policy["free_shipping_threshold"],
-            "isEstimated": True,
-        }
-    fee, _source, policy = await _shipping_total(
-        session,
-        {"shippingZoneId": str(selected.id)},
-        subtotal=money(body.get("subtotal", 0)),
-    )
-    fee = str(fee)
-    zone = serialize_record(selected)
-    label = zone.get("name") or zone.get("city") or zone.get("governorate") or "shipping"
-    return {
-        "shippingCost": fee,
-        "fee": fee,
-        "currencyCode": "YER",
-        "zoneId": str(selected.id),
-        "shippingZoneId": str(selected.id),
-        "matchedZone": label,
-        "label": f"شحن مجاني إلى {label}" if policy["free_shipping"] else f"الشحن إلى {label}",
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="invalid_shipping_request")
+    fee, source, policy = await _shipping_total(session, body, subtotal=money(body.get("subtotal", 0)))
+    zone_id = policy["shipping_zone_id"]
+    data = {
+        "fee": str(fee), "shippingCost": str(fee), "currencyCode": "YER",
+        "label": "شحن مجاني" if fee == 0 else "رسوم الشحن",
         "freeShippingThreshold": policy["free_shipping_threshold"],
-        "isEstimated": False,
-        "zone": zone,
+        "isEstimated": zone_id is None, "source": source,
     }
+    if zone_id:
+        row = await session.get(MODEL_BY_TABLE["shipping_zones"], uuid.UUID(zone_id))
+        zone = serialize_record(row)
+        label = zone.get("city") or zone.get("name") or zone.get("governorate") or "منطقة التوصيل"
+        data.update({
+            "zoneId": zone_id, "shippingZoneId": zone_id, "zone": zone, "matchedZone": label,
+            "label": f"شحن مجاني إلى {label}" if fee == 0 else f"الشحن إلى {label}",
+        })
+    return data
 
 
 @router.post("/coupons/validate")

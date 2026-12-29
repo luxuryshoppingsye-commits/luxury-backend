@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -385,6 +386,19 @@ def local_request_total(payload: dict[str, Any]) -> Decimal:
         if value > 0:
             return value
     return Decimal("0.00")
+
+
+def store_payment_status(total: Any, paid: Any, existing_status: Any = None) -> str:
+    """Use the store ledger, never a receipt's review state or a merchant subtotal."""
+    status = str(existing_status or "").lower()
+    if status in {"refunded", "partial_refund", "partially_refunded"}:
+        return status
+    total, paid = money(total), money(paid)
+    if total > 0 and paid >= total:
+        return "paid"
+    if paid > 0:
+        return "partial"
+    return "rejected" if status == "rejected" else "pending"
 
 
 def derive_local_payment_status(total: Any, paid: Any, existing_status: Any = None) -> str:
@@ -819,6 +833,43 @@ async def _shipping_configuration(session: AsyncSession) -> dict[str, Any]:
     return {**extra, **value} if isinstance(value, dict) else extra
 
 
+def _zone_text(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(re.sub(r"[^\w]+", " ", value.casefold()).split())
+
+
+def match_shipping_zone(zones, body: dict[str, Any]):
+    """Prefer a city within the selected governorate over a region-wide rate."""
+    address = body.get("shippingAddress") or body.get("shipping_address") or body.get("address")
+    structured = address if isinstance(address, dict) else body
+    city = _zone_text(structured.get("city"))
+    governorate = _zone_text(structured.get("governorate"))
+    free_text = f" {_zone_text(address)} "
+    candidates = []
+    for zone in zones:
+        extra = zone.extra_data or {}
+        region = _zone_text(extra.get("governorate") or zone.name)
+        locality = _zone_text(extra.get("city"))
+        aliases = {region, _zone_text(extra.get("name_en"))} - {""}
+        if governorate and governorate not in aliases:
+            continue
+        if locality:
+            if city and city != locality:
+                continue
+            if not city and f" {locality} " not in free_text:
+                continue
+            if not governorate and extra.get("governorate") and not city and f" {region} " not in free_text:
+                continue
+            rank = 2
+        elif governorate or city in aliases or any(f" {name} " in free_text for name in aliases):
+            rank = 1
+        else:
+            continue
+        candidates.append((rank, len(locality or region), zone))
+    return max(candidates, key=lambda item: item[:2])[2] if candidates else None
+
+
 async def _shipping_total(
     session: AsyncSession,
     body: dict[str, Any],
@@ -841,6 +892,15 @@ async def _shipping_total(
     if not zone_id and isinstance(body.get("shippingSelection"), dict):
         selection = body["shippingSelection"]
         zone_id = selection.get("shippingZoneId") or selection.get("shipping_zone_id")
+    if not zone_id and any(body.get(key) for key in ("city", "governorate", "address", "shippingAddress", "shipping_address")):
+        zones = (await session.scalars(
+            select(zones_model)
+            .where(zones_model.is_active.is_(True), zones_model.deleted_at.is_(None))
+            .order_by(zones_model.sort_order, zones_model.id)
+        )).all()
+        matched = match_shipping_zone(zones, body)
+        if matched is not None:
+            zone_id = matched.id
     if zone_id:
         try:
             parsed_zone_id = uuid.UUID(str(zone_id))
@@ -1060,12 +1120,8 @@ async def sync_order_payment_status(session: AsyncSession, order: Order) -> None
         order.payment_status = "refunded"
     elif refunded > 0:
         order.payment_status = "partially_refunded"
-    elif paid >= total and total > 0:
-        order.payment_status = "paid"
-    elif paid > 0:
-        order.payment_status = "partial"
     else:
-        order.payment_status = "pending"
+        order.payment_status = store_payment_status(total, paid)
 
     await sync_order_sales_payables(session, order)
 

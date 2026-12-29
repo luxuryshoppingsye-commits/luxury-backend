@@ -2378,6 +2378,7 @@ class CourierLocationService:
                 "failed": "delivery_failed",
             }.get(status)
             if order_status:
+                previous_status = order.status
                 order.status = order_status
                 if order_status == "delivered":
                     await sync_order_sales_payables(session, order)
@@ -2385,8 +2386,17 @@ class CourierLocationService:
                 session.add(history_model(
                     order_id=order.id,
                     status=order_status,
-                    notes=f"Courier assignment {assignment.id} changed to {status}",
-                    extra_data={"changed_by": str(user.id), "assignment_id": str(assignment.id)},
+                    notes={
+                        "picked_up": "استلم المندوب الطلب.",
+                        "in_transit": "الشحنة في الطريق.",
+                        "delivering": "خرج المندوب للتوصيل.",
+                        "out_for_delivery": "خرج المندوب للتوصيل.",
+                        "delivered": "تم تسليم الطلب.",
+                        "failed": "تعذّر تسليم الطلب.",
+                    }[status],
+                    extra_data={"changed_by": str(user.id), "assignment_id": str(assignment.id),
+                                "previous_status": previous_status, "new_status": order_status,
+                                "courier_status": status},
                 ))
                 message = {
                     "shipped": "تم شحن طلبك.",

@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import MODEL_BY_TABLE
 from ..models.domain import Order, OrderItem
-from .financial_calculator import money
+from .financial_calculator import confirmed_order_payment_totals, money, store_payment_status
 
 
 MERCHANT_FORBIDDEN_FIELDS = frozenset(
@@ -188,6 +188,7 @@ async def merchant_order_list(
             Order.order_number.label("order_number"),
             Order.status.label("status"),
             Order.payment_status.label("payment_status"),
+            Order.total.label("ledger_total"),
             Order.currency_code.label("currency_code"),
             Order.created_at.label("created_at"),
             Order.updated_at.label("updated_at"),
@@ -206,6 +207,7 @@ async def merchant_order_list(
             Order.order_number,
             Order.status,
             Order.payment_status,
+            Order.total,
             Order.currency_code,
             Order.created_at,
             Order.updated_at,
@@ -215,6 +217,9 @@ async def merchant_order_list(
         .limit(limit)
     )
     rows = [dict(row) for row in (await session.execute(statement)).mappings().all()]
+    paid = await confirmed_order_payment_totals(session, [row["id"] for row in rows])
+    for row in rows:
+        row["payment_status"] = store_payment_status(row.pop("ledger_total"), paid.get(row["id"]), row["payment_status"])
     items = await _items_by_order(session, partner_id=partner_id, order_ids=[row["id"] for row in rows])
     return [_order_projection(row, items.get(row["id"], [])) for row in rows]
 
@@ -231,6 +236,7 @@ async def merchant_order_detail(
             Order.order_number.label("order_number"),
             Order.status.label("status"),
             Order.payment_status.label("payment_status"),
+            Order.total.label("ledger_total"),
             Order.currency_code.label("currency_code"),
             Order.created_at.label("created_at"),
             Order.updated_at.label("updated_at"),
@@ -250,6 +256,7 @@ async def merchant_order_detail(
             Order.order_number,
             Order.status,
             Order.payment_status,
+            Order.total,
             Order.currency_code,
             Order.created_at,
             Order.updated_at,
@@ -262,6 +269,8 @@ async def merchant_order_detail(
         raise HTTPException(status_code=404, detail="order_not_found")
     items = await _items_by_order(session, partner_id=partner_id, order_ids=[order_id])
     order_payload = _order_projection(dict(row), items.get(order_id, []))
+    paid = await confirmed_order_payment_totals(session, [order_id])
+    order_payload["payment_status"] = store_payment_status(row["ledger_total"], paid.get(order_id), row["payment_status"])
     return {
         "order": order_payload,
         "items": order_payload["items"],
